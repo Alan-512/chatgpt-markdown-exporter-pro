@@ -393,20 +393,18 @@
     if (!data || !data.mapping || !data.current_node) return false;
 
     const visited = new Set();
-    let lastMeaningfulMessage = null;
     let nodeId = data.current_node;
     while (nodeId && !visited.has(nodeId)) {
       visited.add(nodeId);
       const node = data.mapping[nodeId];
       const message = node?.message;
-      if (message && message.author?.role && message.author.role !== 'system') {
-        lastMeaningfulMessage = message;
-      }
+      // Stop at the latest exchange. An older reply cannot answer a newer user turn.
+      const role = message?.author?.role;
+      if (role === 'user') return false;
+      if (role === 'assistant') return hasChatGPTMessageContent(message);
       nodeId = node?.parent || null;
     }
-
-    return lastMeaningfulMessage?.author?.role === 'assistant' &&
-      hasChatGPTMessageContent(lastMeaningfulMessage);
+    return false;
   }
 
   function getChatGPTDomText(node) {
@@ -429,42 +427,30 @@
   }
 
   function extractChatGPTTemporaryDomConversation(conversationId) {
-    const selectors = [
-      'main [data-message-author-role="user"]',
-      'main [data-message-author-role="assistant"]',
-      '[data-message-author-role="user"]',
-      '[data-message-author-role="assistant"]'
-    ];
+    const selector = [
+      '[data-turn="user"]', '[data-turn="assistant"]',
+      '[data-message-author-role="user"]', '[data-message-author-role="assistant"]'
+    ].join(', ');
+    const root = document.querySelector('main') || document;
     const candidates = [];
-    const seen = new Set();
 
-    for (const selector of selectors) {
-      let nodes = [];
-      try {
-        nodes = Array.from(document.querySelectorAll(selector));
-      } catch (e) {}
-
-      for (const node of nodes) {
-        if (!node || seen.has(node)) continue;
-        const role = node.getAttribute?.('data-message-author-role');
-        const text = getChatGPTDomText(node);
-        if (!['user', 'assistant'].includes(role) || !text) continue;
-        if (candidates.some(candidate => candidate.node.contains?.(node))) continue;
-        for (let i = candidates.length - 1; i >= 0; i--) {
-          if (node.contains?.(candidates[i].node)) candidates.splice(i, 1);
-        }
-        seen.add(node);
-        candidates.push({ node, role, text });
+    // A single query preserves turn order even when only some messages
+    // have author attributes. Skip matches nested inside another turn.
+    for (const node of root.querySelectorAll(selector)) {
+      if (node.parentElement?.closest(selector)) continue;
+      const role = node.getAttribute('data-turn') || node.getAttribute('data-message-author-role');
+      let text;
+      if (role === 'user') {
+        const body = node.querySelector('[data-testid="collapsible-user-message-content"], .whitespace-pre-wrap');
+        text = getChatGPTDomText(body || node);
+      } else {
+        const blocks = Array.from(node.querySelectorAll('.markdown'));
+        text = blocks.length
+          ? blocks.map(getChatGPTDomText).filter(Boolean).join('\n\n')
+          : getChatGPTDomText(node);
       }
+      if (text) candidates.push({ role, text });
     }
-
-    candidates.sort((a, b) => {
-      if (typeof a.node.compareDocumentPosition !== 'function') return 0;
-      const position = a.node.compareDocumentPosition(b.node);
-      if (position & 4) return -1;
-      if (position & 2) return 1;
-      return 0;
-    });
 
     if (!candidates.some(candidate => candidate.role === 'assistant')) {
       throw new Error('Could not extract the ChatGPT assistant reply from the current page. Wait for the reply to finish, then try again.');
@@ -505,15 +491,18 @@
     };
   }
 
-  async function recoverChatGPTTemporaryConversation(data, conversationId) {
-    if (!isChatGPTTemporaryPage() || hasChatGPTAssistantMessage(data)) return data;
+  async function fetchChatGPTConversation(conversationId) {
+    if (!isChatGPTTemporaryPage()) return fetchConversation(conversationId);
 
     try {
+      const data = await fetchConversation(conversationId);
+      if (hasChatGPTAssistantMessage(data)) return data;
+      // Temporary records can lag behind the rendered reply.
       const freshData = await fetchConversation(conversationId);
       if (hasChatGPTAssistantMessage(freshData)) return freshData;
-      data = freshData;
-    } catch (e) {}
-
+    } catch (e) {
+      // Temporary conversations may be unavailable from the history endpoint.
+    }
     return extractChatGPTTemporaryDomConversation(conversationId);
   }
 
@@ -1775,7 +1764,7 @@
         // overwrite the earlier full snapshot, so they are not authoritative
         // for export. Always request the unparameterized full tree here.
         if (!platform || platform === 'chatgpt') {
-          data = await fetchConversation(conversationId);
+          data = await fetchChatGPTConversation(conversationId);
         } else if (!data) {
           if (platform === 'claude') {
             data = await fetchClaudeConversation(conversationId);
@@ -1784,10 +1773,6 @@
           } else if (platform === 'perplexity') {
             data = await fetchPerplexityConversation(conversationId);
           }
-        }
-
-        if (platform === 'chatgpt') {
-          data = await recoverChatGPTTemporaryConversation(data, conversationId);
         }
 
         window.postMessage({

@@ -333,56 +333,33 @@ test('fetches the complete ChatGPT tree on export after a partial page response'
   assert.equal(exportResponse.data.mapping.older.parent, 'root');
 });
 
-test('recovers the visible ChatGPT assistant reply when a temporary payload is user-only', async () => {
-  const messages = [];
-  let messageHandler = null;
-  const userNode = {
-    textContent: 'hi',
-    getAttribute(name) {
-      return name === 'data-message-author-role' ? 'user' : null;
-    },
-    contains() { return false; },
-    compareDocumentPosition() { return 4; }
-  };
-  const assistantNode = {
-    textContent: 'Hi! How can I help?',
-    getAttribute(name) {
-      return name === 'data-message-author-role' ? 'assistant' : null;
-    },
-    contains() { return false; },
-    compareDocumentPosition() { return 2; }
-  };
-  const partialPayload = {
-    conversation_id: CONVERSATION_ID,
-    title: 'Temporary Chat',
-    current_node: 'user-node',
-    mapping: {
-      root: { id: 'root', parent: null, message: null },
-      'user-node': {
-        id: 'user-node',
-        parent: 'root',
-        message: {
-          id: 'user-message',
-          author: { role: 'user' },
-          content: { content_type: 'text', parts: ['hi'] }
-        }
+const userOnly = {
+  conversation_id: CONVERSATION_ID,
+  title: 'Temporary Chat',
+  current_node: 'user-node',
+  mapping: {
+    root: { id: 'root', parent: null, message: null },
+    'user-node': {
+      id: 'user-node',
+      parent: 'root',
+      message: {
+        id: 'user-message',
+        author: { role: 'user' },
+        content: { content_type: 'text', parts: ['hi'] }
       }
     }
-  };
+  }
+};
+
+async function exportTemporaryChat(payloads, nodes = []) {
+  const messages = [];
+  let messageHandler;
   const document = {
-    currentScript: { dataset: { token: TOKEN } },
     title: 'ChatGPT',
+    querySelector() { return null; },
     querySelectorAll(selector) {
-      if (selector.includes('data-message-author-role="user"')) return [userNode];
-      if (selector.includes('data-message-author-role="assistant"')) return [assistantNode];
-      return [];
+      return nodes.filter(node => selector.includes(`[${node.attribute}="${node.role}"]`));
     }
-  };
-  const response = {
-    ok: true,
-    status: 200,
-    statusText: 'OK',
-    json: async () => partialPayload
   };
   const window = {
     location: {
@@ -392,11 +369,11 @@ test('recovers the visible ChatGPT assistant reply when a temporary payload is u
       href: `https://chatgpt.com/?temporary-chat=true`,
       origin: 'https://chatgpt.com'
     },
-    fetch: async url => (
-      url === '/api/auth/session'
-        ? { ok: true, json: async () => ({ accessToken: 'session-token' }) }
-        : response
-    ),
+    fetch: async url => {
+      if (url === '/api/auth/session') return createJsonResponse({ accessToken: 'session-token' });
+      const payload = payloads.shift();
+      return payload instanceof Response ? payload : createJsonResponse(payload);
+    },
     postMessage(message) {
       if (message.type !== 'OAI_INJECTOR_READY') messages.push(message);
     },
@@ -430,11 +407,92 @@ test('recovers the visible ChatGPT assistant reply when a temporary payload is u
   });
 
   assert.equal(messages.length, 1);
-  assert.equal(messages[0].success, true);
-  assert.equal(messages[0].data.extraction, 'dom');
-  const currentMessage = messages[0].data.mapping[messages[0].data.current_node].message;
+  return messages[0];
+}
+
+function chatNode(attribute, role, textContent) {
+  return {
+    attribute, role, textContent,
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    getAttribute(name) { return name === attribute ? role : null; }
+  };
+}
+
+const answered = {
+  ...userOnly,
+  current_node: 'reply',
+  mapping: {
+    ...userOnly.mapping,
+    reply: {
+      parent: 'user-node',
+      message: { author: { role: 'assistant' }, content: { parts: ['API reply'] } }
+    }
+  }
+};
+
+test('keeps the complete temporary ChatGPT response without needing rendered messages', async () => {
+  const result = await exportTemporaryChat([answered]);
+  assert.equal(result.success, true, result.error);
+  assert.deepEqual(result.data, answered);
+});
+
+test('uses a complete retry when a temporary reply was initially missing', async () => {
+  const result = await exportTemporaryChat([userOnly, answered]);
+  assert.equal(result.success, true, result.error);
+  assert.deepEqual(result.data, answered);
+});
+
+test('recovers the visible ChatGPT assistant reply when a temporary payload is user-only', async () => {
+  const result = await exportTemporaryChat([userOnly, userOnly], [
+    chatNode('data-message-author-role', 'user', 'hi'),
+    chatNode('data-message-author-role', 'assistant', 'Hi! How can I help?')
+  ]);
+  assert.equal(result.success, true, result.error);
+  assert.equal(result.data.extraction, 'dom');
+  const currentMessage = result.data.mapping[result.data.current_node].message;
   assert.equal(currentMessage.author.role, 'assistant');
   assert.equal(currentMessage.content.parts[0], 'Hi! How can I help?');
+});
+
+test('exports rendered temporary turns when ChatGPT history is unavailable', async () => {
+  const result = await exportTemporaryChat([new Response(null, { status: 404 })], [
+    chatNode('data-turn', 'user', 'hi'),
+    chatNode('data-turn', 'assistant', 'visible reply')
+  ]);
+  assert.equal(result.success, true, result.error);
+  assert.equal(result.data.extraction, 'dom');
+  assert.equal(result.data.mapping[result.data.current_node].message.content.parts[0], 'visible reply');
+});
+
+test('does not report success when the temporary chat has no assistant reply', async () => {
+  const result = await exportTemporaryChat([userOnly, userOnly], [
+    chatNode('data-turn', 'user', 'hi'),
+    chatNode('data-turn', 'assistant', '  ')
+  ]);
+  assert.equal(result.success, false);
+  assert.match(result.error, /Wait for the reply to finish/);
+});
+
+test('recovers mixed ChatGPT turn and message markup without accepting an older reply', async () => {
+  const latest = {
+    ...answered,
+    current_node: 'followup',
+    mapping: { ...answered.mapping, followup: { ...userOnly.mapping['user-node'], parent: 'reply' } }
+  };
+  const turn = chatNode('data-turn', 'assistant', 'first answer');
+  const nested = chatNode('data-message-author-role', 'assistant', 'first answer');
+  nested.parentElement = { closest: () => turn };
+  turn.querySelectorAll = selector => selector === '.markdown' ? [nested] : [];
+  const result = await exportTemporaryChat([latest, latest], [
+    chatNode('data-message-author-role', 'user', 'hi'),
+    turn, nested,
+    chatNode('data-turn', 'user', 'follow-up'),
+    chatNode('data-turn', 'assistant', 'second answer')
+  ]);
+  assert.equal(result.success, true, result.error);
+  assert.deepEqual(Array.from(Object.values(result.data.mapping), node => node.message.content.parts[0]),
+    ['hi', 'first answer', 'follow-up', 'second answer']);
 });
 
 test('emits a Gemini conversation ID from a batchexecute response', async () => {
